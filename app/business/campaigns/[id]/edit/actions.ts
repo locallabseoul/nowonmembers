@@ -6,9 +6,9 @@ import { revalidatePath } from "next/cache";
 import { requireRole } from "@/lib/auth/guards";
 import { getKoreaTodayString } from "@/lib/campaign-lifecycle";
 import { logEvent } from "@/lib/events";
+import { CAMPAIGN_IMAGE_BUCKET, readSubmittedCampaignImagePaths } from "@/lib/campaign-images";
 import { collectFieldErrors, fieldError, hasErrors, keepValues, type FormState } from "@/lib/form-errors";
 
-const CAMPAIGN_IMAGE_BUCKET = "campaign-images";
 const MAX_CAMPAIGN_IMAGE_BYTES = 10 * 1024 * 1024;
 const ALLOWED_CAMPAIGN_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 
@@ -124,6 +124,7 @@ export async function updateCampaign(_prevState: FormState, formData: FormData):
   const coverImage = getImageFile(formData, "cover_image");
   const referenceImages = getImageFiles(formData, "reference_images").slice(0, 6);
   const resubmit = formData.get("resubmit") === "on";
+  const submittedImages = readSubmittedCampaignImagePaths(formData, user.id);
 
   const kept = keepValues(formData, [
     "title",
@@ -168,7 +169,21 @@ export async function updateCampaign(_prevState: FormState, formData: FormData):
     reference_images: referenceImages.map((file) => validateImageFile(file, "참고 사진")).find(Boolean) ?? null
   });
 
-  if (hasErrors(invalid)) return { ...invalid, values: kept };
+  // 저장하지 못하고 끝나면 브라우저가 미리 올린 이미지를 지운다.
+  const discardSubmittedImages = async () => {
+    if (submittedImages.isValid && submittedImages.allPaths.length) {
+      await supabase.storage.from(CAMPAIGN_IMAGE_BUCKET).remove(submittedImages.allPaths);
+    }
+  };
+
+  if (!submittedImages.isValid) {
+    return { ...fieldError("cover_image", "이미지 경로가 올바르지 않습니다. 사진을 다시 선택해주세요."), values: kept };
+  }
+
+  if (hasErrors(invalid)) {
+    await discardSubmittedImages();
+    return { ...invalid, values: kept };
+  }
 
   const { data: campaign, error: campaignError } = await supabase
     .from("campaigns")
@@ -177,15 +192,18 @@ export async function updateCampaign(_prevState: FormState, formData: FormData):
     .maybeSingle();
 
   if (campaignError || !campaign) {
+    await discardSubmittedImages();
     return { formError: "캠페인을 찾을 수 없습니다.", values: kept };
   }
 
   const owner = Array.isArray(campaign.business_profiles) ? campaign.business_profiles[0] : campaign.business_profiles;
   if (owner?.user_id !== user.id) {
+    await discardSubmittedImages();
     return { formError: "본인 가게의 캠페인만 수정할 수 있습니다.", values: kept };
   }
 
   if (!EDITABLE_STATUSES.includes(campaign.status)) {
+    await discardSubmittedImages();
     return { formError: "초안 또는 수정 요청 상태의 캠페인만 수정할 수 있습니다.", values: kept };
   }
 
@@ -195,6 +213,19 @@ export async function updateCampaign(_prevState: FormState, formData: FormData):
     ? campaign.reference_image_urls
     : [];
 
+  if (submittedImages.coverPath) {
+    uploadedPaths.push(submittedImages.coverPath);
+    coverImageUrl = supabase.storage.from(CAMPAIGN_IMAGE_BUCKET).getPublicUrl(submittedImages.coverPath).data.publicUrl;
+  }
+  // 참고 사진은 새로 올린 것이 있을 때만 통째로 교체한다.
+  if (submittedImages.referencePaths.length) {
+    uploadedPaths.push(...submittedImages.referencePaths);
+    referenceImageUrls = submittedImages.referencePaths.map(
+      (path) => supabase.storage.from(CAMPAIGN_IMAGE_BUCKET).getPublicUrl(path).data.publicUrl
+    );
+  }
+
+  // 구버전 화면에서 파일을 직접 보낸 경우(배포 직후 열려 있던 탭).
   try {
     if (coverImage) {
       const uploaded = await uploadCampaignImage({ supabase, userId: user.id, file: coverImage });

@@ -30,6 +30,7 @@ export default async function NewCampaignPage({ searchParams }: { searchParams: 
       businessLatitude={business.latitude === null ? "" : String(business.latitude)}
       businessLongitude={business.longitude === null ? "" : String(business.longitude)}
       availablePoints={Number(wallet?.available_points ?? 0)}
+      draftOwnerId={business.id}
     />
   );
 }

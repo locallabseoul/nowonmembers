@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useActionState, useState, type ChangeEvent } from "react";
+import { startTransition, useActionState, useState, type ChangeEvent, type FormEvent } from "react";
 import { CircleAlert, Lock } from "lucide-react";
 import { emptyFormState } from "@/lib/form-errors";
 import { FieldError, FieldLabel, FormBanner, FormField, fieldControlClassName } from "@/app/components/form-field";
@@ -14,6 +14,7 @@ import {
 } from "@/lib/campaign-options";
 import { HEIC_CONVERSION_FAILED_MESSAGE, convertHeicToJpeg, isHeicFile, replaceHeicSelection } from "@/lib/heic";
 import { formatPoints } from "@/lib/points";
+import { CAMPAIGN_IMAGE_UPLOAD_FAILED_MESSAGE, uploadCampaignImages } from "@/lib/campaign-images";
 import { updateCampaign } from "./actions";
 
 export type CampaignEditValues = {
@@ -52,6 +53,47 @@ export function CampaignEditForm({ campaign }: { campaign: CampaignEditValues })
   // 아이폰 사진(HEIC)은 제출 전에 JPEG로 바꾼다. 변환 실패 안내는 서버 검증 오류와
   // 별도로 관리해야 다음 제출 결과에 묻히지 않는다.
   const [heicErrors, setHeicErrors] = useState<{ cover?: string; reference?: string }>({});
+  const [isUploading, setIsUploading] = useState(false);
+  const [uploadError, setUploadError] = useState("");
+  const isBusy = isPending || isUploading;
+
+  // 사진은 브라우저에서 스토리지로 바로 올리고 서버에는 경로만 보낸다. 파일을 요청에
+  // 실으면 Vercel의 4.5MB 본문 제한에 걸려 서버까지 도달하지 못한다.
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (isBusy) return;
+
+    const form = event.currentTarget;
+    const submission = new FormData(form);
+    const coverFile = submission.get("cover_image");
+    const referenceFiles = submission
+      .getAll("reference_images")
+      .filter((value): value is File => value instanceof File && value.size > 0);
+    const files = [
+      ...(coverFile instanceof File && coverFile.size > 0 ? [coverFile] : []),
+      ...referenceFiles
+    ];
+    submission.delete("cover_image");
+    submission.delete("reference_images");
+    setUploadError("");
+
+    if (files.length) {
+      setIsUploading(true);
+      try {
+        const paths = await uploadCampaignImages(files);
+        const hasCover = coverFile instanceof File && coverFile.size > 0;
+        if (hasCover) submission.set("cover_image_path", paths[0]);
+        (hasCover ? paths.slice(1) : paths).forEach((path) => submission.append("reference_image_paths", path));
+      } catch {
+        setUploadError(CAMPAIGN_IMAGE_UPLOAD_FAILED_MESSAGE);
+        return;
+      } finally {
+        setIsUploading(false);
+      }
+    }
+
+    startTransition(() => formAction(submission));
+  }
 
   async function handleCoverImageChange(event: ChangeEvent<HTMLInputElement>) {
     const input = event.currentTarget;
@@ -83,7 +125,7 @@ export function CampaignEditForm({ campaign }: { campaign: CampaignEditValues })
   }
 
   return (
-    <form action={formAction} className="space-y-6">
+    <form onSubmit={handleSubmit} className="space-y-6">
       <input type="hidden" name="campaign_id" value={campaign.id} />
       {/* 주소와 좌표는 이 화면에서 바꾸지 않는다. 값이 사라지지 않도록 그대로 넘긴다. */}
       <input type="hidden" name="region" value={campaign.region} />
@@ -283,7 +325,7 @@ export function CampaignEditForm({ campaign }: { campaign: CampaignEditValues })
             className="block w-full text-sm text-slate-500 file:mr-4 file:rounded-lg file:border-0 file:bg-primary/10 file:px-4 file:py-2 file:font-bold file:text-primary"
           />
           <p className="mt-2 text-xs text-slate-500">새로 선택하지 않으면 기존 이미지가 유지됩니다.</p>
-          <FieldError>{heicErrors.cover || fieldErrors.cover_image}</FieldError>
+          <FieldError>{heicErrors.cover || uploadError || fieldErrors.cover_image}</FieldError>
         </div>
 
         <div>
@@ -330,10 +372,10 @@ export function CampaignEditForm({ campaign }: { campaign: CampaignEditValues })
 
         <div className="mt-6 flex flex-col gap-3 sm:flex-row">
           <button
-            disabled={isPending}
+            disabled={isBusy}
             className="inline-flex flex-1 items-center justify-center rounded-xl bg-primary px-6 py-3.5 font-black text-white transition-colors hover:bg-primaryHover disabled:cursor-wait disabled:opacity-60"
           >
-            {isPending ? "저장하는 중..." : "저장하기"}
+            {isUploading ? "사진 올리는 중..." : isPending ? "저장하는 중..." : "저장하기"}
           </button>
           <Link
             href={`/business/dashboard?campaign=${campaign.id}`}

@@ -1,5 +1,6 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent } from "react";
 import {
   ArrowLeft,
@@ -36,6 +37,7 @@ import {
   replaceHeicSelection,
   uploadableImageTypes
 } from "@/lib/heic";
+import { CAMPAIGN_IMAGE_UPLOAD_FAILED_MESSAGE, removeCampaignImages, uploadCampaignImages } from "@/lib/campaign-images";
 
 type CampaignCreateWizardProps = {
   action: (formData: FormData) => void | Promise<void>;
@@ -46,7 +48,76 @@ type CampaignCreateWizardProps = {
   businessLatitude?: string;
   businessLongitude?: string;
   availablePoints?: number;
+  draftOwnerId?: string;
 };
+
+type StoredCampaignDraft = {
+  version: 1;
+  step: number;
+  fields: Record<string, string[]>;
+  keywordTags: string[];
+  address: {
+    query: string;
+    selected: string;
+    detail: string;
+    coordinates: { latitude: string; longitude: string } | null;
+  };
+};
+
+// 파일, 동의 체크, 주소·키워드(별도 상태로 관리)는 폼 필드 저장에서 뺀다.
+const draftExcludedFields = new Set([
+  "cover_image",
+  "reference_images",
+  "final_agree",
+  "point_policy_agree",
+  "keywords",
+  "region",
+  "region_detail",
+  "latitude",
+  "longitude"
+]);
+
+function collectDraftFields(form: HTMLFormElement) {
+  const fields: Record<string, string[]> = {};
+  Array.from(form.elements).forEach((element) => {
+    if (!(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement)) return;
+    if (!element.name || draftExcludedFields.has(element.name)) return;
+    if (element instanceof HTMLInputElement && element.type === "file") return;
+
+    if (element instanceof HTMLInputElement && (element.type === "checkbox" || element.type === "radio")) {
+      fields[element.name] ??= [];
+      if (element.checked) fields[element.name].push(element.value);
+      return;
+    }
+
+    fields[element.name] = [element.value];
+  });
+  return fields;
+}
+
+function applyDraftFields(form: HTMLFormElement, fields: Record<string, string[]>) {
+  Array.from(form.elements).forEach((element) => {
+    if (!(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement)) return;
+    const values = fields[element.name];
+    if (!values || draftExcludedFields.has(element.name)) return;
+    if (element instanceof HTMLInputElement && element.type === "file") return;
+
+    if (element instanceof HTMLInputElement && (element.type === "checkbox" || element.type === "radio")) {
+      element.checked = values.includes(element.value);
+      return;
+    }
+
+    element.value = values[0] ?? "";
+  });
+}
+
+// 서버 액션의 redirect()는 예외로 전달된다. digest 형식: "NEXT_REDIRECT;push;/경로;307;"
+function getNextRedirectUrl(error: unknown) {
+  const digest = (error as { digest?: unknown } | null)?.digest;
+  if (typeof digest !== "string" || !digest.startsWith("NEXT_REDIRECT")) return null;
+
+  return digest.split(";")[2] || "/business/dashboard";
+}
 
 const steps = [
   {
@@ -258,9 +329,17 @@ export function CampaignCreateWizard({
   businessAddressDetail = "",
   businessLatitude = "",
   businessLongitude = "",
-  availablePoints = 0
+  availablePoints = 0,
+  draftOwnerId = "default"
 }: CampaignCreateWizardProps) {
+  const router = useRouter();
   const formRef = useRef<HTMLFormElement>(null);
+  const draftDirtyRef = useRef(false);
+  const draftStorageKey = `campaign-create-wizard:${draftOwnerId}`;
+  const [draftLoaded, setDraftLoaded] = useState(false);
+  const [draftNotice, setDraftNotice] = useState("");
+  const [submissionError, setSubmissionError] = useState("");
+  const [submitStage, setSubmitStage] = useState<"idle" | "upload" | "save">("idle");
   const regionInputRef = useRef<HTMLInputElement>(null);
   const keywordInputRef = useRef<HTMLInputElement>(null);
   const keywordHiddenInputRef = useRef<HTMLInputElement>(null);
@@ -308,6 +387,46 @@ export function CampaignCreateWizard({
     };
   }, []);
 
+  // 브라우저에 남은 임시저장을 불러온다. 사진은 저장하지 않으므로 다시 첨부해야 한다.
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(draftStorageKey);
+      const form = formRef.current;
+      if (saved && form) {
+        const draft = JSON.parse(saved) as Partial<StoredCampaignDraft>;
+        if (draft.version === 1 && draft.fields) {
+          applyDraftFields(form, draft.fields);
+          if (Array.isArray(draft.keywordTags)) setKeywordTagValues(draft.keywordTags.map(String));
+          if (draft.address) {
+            setAddressQuery(draft.address.query ?? "");
+            setSelectedAddress(draft.address.selected ?? "");
+            setAddressDetail(draft.address.detail ?? "");
+            setSelectedCoordinates(draft.address.coordinates ?? null);
+            if (regionInputRef.current) regionInputRef.current.value = draft.address.query ?? "";
+          }
+          if (typeof draft.step === "number" && Number.isInteger(draft.step)) {
+            setStep(Math.min(Math.max(draft.step, 0), steps.length - 1));
+          }
+          setCampaignDraft(createCampaignDraftFromForm(form, defaultSchedule));
+          draftDirtyRef.current = true;
+          setDraftNotice("작성하던 내용을 불러왔어요. 사진은 저장되지 않으니 다시 첨부해주세요.");
+        }
+      }
+    } catch {
+      window.localStorage.removeItem(draftStorageKey);
+    } finally {
+      setDraftLoaded(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftStorageKey]);
+
+  // 입력할 때마다 자동으로 임시저장한다. 제출 오류나 새로고침에도 다시 쓰지 않게 하기 위해서다.
+  useEffect(() => {
+    if (!draftLoaded || !draftDirtyRef.current) return;
+    saveDraft();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftLoaded, campaignDraft, keywordTags, addressQuery, selectedAddress, addressDetail, selectedCoordinates, step]);
+
   useEffect(() => {
     const query = addressQuery.trim();
     if (query.length < 2 || query === selectedAddress) {
@@ -353,7 +472,42 @@ export function CampaignCreateWizard({
   }
 
   function handleFormDraftChange() {
+    draftDirtyRef.current = true;
     refreshCampaignDraft();
+  }
+
+  function saveDraft() {
+    const form = formRef.current;
+    if (!form) return false;
+    const draft: StoredCampaignDraft = {
+      version: 1,
+      step,
+      fields: collectDraftFields(form),
+      keywordTags: keywordTagsRef.current,
+      address: { query: addressQuery, selected: selectedAddress, detail: addressDetail, coordinates: selectedCoordinates }
+    };
+
+    try {
+      window.localStorage.setItem(draftStorageKey, JSON.stringify(draft));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function handleSaveDraftClick() {
+    commitKeywordInput();
+    draftDirtyRef.current = true;
+    setDraftNotice(
+      saveDraft()
+        ? "임시저장했어요. 이 브라우저에서 다시 열면 이어서 작성할 수 있어요. (사진 제외)"
+        : "임시저장에 실패했어요. 브라우저의 저장 공간 설정을 확인해주세요."
+    );
+  }
+
+  function handleDiscardDraftClick() {
+    window.localStorage.removeItem(draftStorageKey);
+    window.location.reload();
   }
 
   function setRegionValue(value: string) {
@@ -488,18 +642,75 @@ export function CampaignCreateWizard({
     setStep((currentStep) => currentStep - 1);
   }
 
-  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (submitStage !== "idle") return;
+
     commitKeywordInput();
     refreshCampaignDraft();
     const firstInvalidStep = steps.findIndex((_, stepIndex) => !validateStep(stepIndex, false));
-    if (firstInvalidStep === -1) {
-      setFieldErrors({});
+    if (firstInvalidStep !== -1) {
+      setStep(firstInvalidStep);
+      window.requestAnimationFrame(() => validateStep(firstInvalidStep));
       return;
     }
 
-    event.preventDefault();
-    setStep(firstInvalidStep);
-    window.requestAnimationFrame(() => validateStep(firstInvalidStep));
+    setFieldErrors({});
+    setSubmissionError("");
+    saveDraft();
+
+    const form = event.currentTarget;
+    const coverFile = coverImagePreview?.file;
+    if (!coverFile) {
+      setStep(0);
+      setFieldErrors({ cover_image: "대표 이미지를 등록해주세요." });
+      return;
+    }
+
+    // 사진은 브라우저에서 스토리지로 바로 올리고, 서버에는 경로만 보낸다.
+    let uploadedPaths: string[] = [];
+    setSubmitStage("upload");
+    try {
+      uploadedPaths = await uploadCampaignImages([coverFile, ...referenceImagePreviews.map((preview) => preview.file)]);
+    } catch {
+      setSubmissionError(CAMPAIGN_IMAGE_UPLOAD_FAILED_MESSAGE);
+      setSubmitStage("idle");
+      return;
+    }
+
+    const [coverPath, ...referencePaths] = uploadedPaths;
+    const submission = new FormData(form);
+    submission.delete("cover_image");
+    submission.delete("reference_images");
+    submission.set("cover_image_path", coverPath);
+    referencePaths.forEach((path) => submission.append("reference_image_paths", path));
+
+    setSubmitStage("save");
+    try {
+      await action(submission);
+      window.localStorage.removeItem(draftStorageKey);
+      router.push("/business/dashboard");
+    } catch (submissionFailure) {
+      const redirectUrl = getNextRedirectUrl(submissionFailure);
+      if (redirectUrl) {
+        const target = new URL(redirectUrl, window.location.origin);
+        // 입력값 오류는 같은 화면으로 돌아온다. 이동하지 않고 그 자리에서 보여줘서
+        // 입력 내용과 첨부한 사진을 그대로 둔다. 서버가 올린 사진은 이미 지웠다.
+        if (target.pathname === "/business/campaigns/new" && target.searchParams.get("error")) {
+          setSubmissionError(target.searchParams.get("error") ?? "");
+          setSubmitStage("idle");
+          window.scrollTo({ top: 0, behavior: "smooth" });
+          return;
+        }
+        window.localStorage.removeItem(draftStorageKey);
+        router.push(redirectUrl);
+        return;
+      }
+
+      await removeCampaignImages(uploadedPaths);
+      setSubmissionError("캠페인 저장 중 오류가 발생했습니다. 입력한 내용은 그대로 남아 있으니 잠시 후 다시 시도해주세요.");
+      setSubmitStage("idle");
+    }
   }
 
   function getImageValidationMessage(file: File) {
@@ -737,10 +948,18 @@ export function CampaignCreateWizard({
         <div className={`mb-8 ${isLastStep ? "mx-auto max-w-4xl text-center" : "text-center sm:text-left"}`}>
           <h1 className="mb-2 text-2xl font-black text-charcoal sm:text-3xl">{current.title}</h1>
           <p className="text-slate-500">{current.description}</p>
-          {error ? <div className="mt-4"><FormBanner>{error}</FormBanner></div> : null}
+          {submissionError || error ? <div className="mt-4"><FormBanner>{submissionError || error}</FormBanner></div> : null}
+          {draftNotice ? (
+            <div className="mt-4 flex flex-col gap-2 rounded-xl border border-primary/15 bg-primary/5 px-4 py-3 text-left text-sm font-bold text-slate-600 sm:flex-row sm:items-center sm:justify-between">
+              <span>{draftNotice}</span>
+              <button type="button" onClick={handleDiscardDraftClick} className="shrink-0 text-xs font-black text-slate-400 underline underline-offset-2 hover:text-primary">
+                처음부터 다시 쓰기
+              </button>
+            </div>
+          ) : null}
         </div>
 
-        <form ref={formRef} action={action} noValidate onInput={handleFormDraftChange} onChange={handleFormDraftChange} onSubmit={handleSubmit}>
+        <form ref={formRef} noValidate onInput={handleFormDraftChange} onChange={handleFormDraftChange} onSubmit={handleSubmit}>
           <StepPanel index={0} active={step === 0}>
             <FormCard>
               <section>
@@ -1128,12 +1347,15 @@ export function CampaignCreateWizard({
               {step === 0 ? "취소" : "이전"}
             </button>
             <div className="flex w-full gap-3 sm:w-auto">
-              <button type="button" className="flex w-full items-center justify-center rounded-xl px-6 py-3.5 font-medium text-slate-500 transition-colors hover:bg-slate-200 hover:text-slate-700 sm:w-auto">
+              <button type="button" onClick={handleSaveDraftClick} className="flex w-full items-center justify-center rounded-xl px-6 py-3.5 font-medium text-slate-500 transition-colors hover:bg-slate-200 hover:text-slate-700 sm:w-auto">
                 임시저장
               </button>
               {isLastStep ? (
-                <button className="flex w-full items-center justify-center gap-2 rounded-xl bg-primary px-10 py-3.5 font-black text-white shadow-md shadow-primary/30 transition-all hover:-translate-y-0.5 hover:bg-primaryHover sm:w-auto">
-                  포인트 예약하고 검수 요청
+                <button
+                  disabled={submitStage !== "idle"}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-primary px-10 py-3.5 font-black text-white shadow-md shadow-primary/30 transition-all hover:-translate-y-0.5 hover:bg-primaryHover disabled:cursor-wait disabled:opacity-70 disabled:hover:translate-y-0 sm:w-auto"
+                >
+                  {submitStage === "upload" ? "사진 올리는 중..." : submitStage === "save" ? "검수 요청하는 중..." : "포인트 예약하고 검수 요청"}
                   <Check size={16} />
                 </button>
               ) : (
