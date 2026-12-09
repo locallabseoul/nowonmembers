@@ -683,6 +683,7 @@ export function CampaignCreateWizard({
     submission.delete("cover_image");
     submission.delete("reference_images");
     submission.set("cover_image_path", coverPath);
+    submission.set("keywords", keywordTagsRef.current.join(","));
     referencePaths.forEach((path) => submission.append("reference_image_paths", path));
 
     setSubmitStage("save");
@@ -1175,7 +1176,8 @@ export function CampaignCreateWizard({
                     className="min-w-[160px] flex-1 border-none bg-transparent p-1 text-sm outline-none placeholder:text-slate-400"
                     placeholder={keywordTags.length ? "키워드 추가..." : "예: 노원맛집 입력 후 Tab 또는 쉼표"}
                   />
-                  <input ref={keywordHiddenInputRef} type="hidden" name="keywords" defaultValue="" />
+                  {/* 태그 상태와 직접 연결한다. defaultValue로 두면 다시 그릴 때마다 React가 빈 값으로 되돌려 키워드가 저장되지 않았다. */}
+                  <input ref={keywordHiddenInputRef} type="hidden" name="keywords" value={keywordTags.join(",")} readOnly />
                 </div>
                 <FieldError>{fieldErrors.keywords}</FieldError>
               </section>
