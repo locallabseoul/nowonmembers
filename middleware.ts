@@ -7,6 +7,11 @@ type CookieToSet = { name: string; value: string; options: CookieOptions };
 // persisted when a Server Action or Route Handler runs. This middleware refreshes the
 // session on every navigation and writes the rotated tokens back to the browser.
 export async function middleware(request: NextRequest) {
+  // Public liveness probe must not wait for an unrelated auth refresh.
+  if (request.nextUrl.pathname === "/api/health") {
+    return NextResponse.next({ request });
+  }
+
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
